@@ -6,51 +6,26 @@ import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.ToDoubleFunction;
 
 /**
- * Orders an already bounded set of craftable recipes as a ladder of tiers.
- * Retrieval and {@code canCraft} stay outside: this only orders.
+ * Orders an already bounded set of craftable recipes by {@link CraftModel} score.
+ * Retrieval and {@code canCraft} stay outside: this only describes and orders.
  */
 public final class SuggestionRanker {
     public static final double RECENCY_WINDOW_MS = 60_000d;
     public static final double RECENCY_TAU_MS = 20_000d;
     public static final long REPEAT_WINDOW_MS = 10_000L;
-    public static final double RECENCY_WEIGHT = 10d;
-    public static final double FILL_WEIGHT = 20d;
-    public static final int FRESH_OUTPUT = 40;
-    public static final int OWNED = -30;
-    public static final int COMPRESSION = -50;
-    /** How far apart neighbouring ladder rungs sit. Learned evidence has to clear this to pass one. */
-    public static final double TIER_STEP = 1.2d;
-    public static final double LEARNING_ALPHA = 1d;
-    /** One or two choices stay on the ladder. The third matching choice can move a rung. */
-    public static final int LEARNING_MIN_EVENTS = 3;
-
-    /** Declaration order is the ladder, top first. */
-    public enum Tier {
-        /** The grid already holds this whole recipe; Tab adds one more set. */
-        COMPLETE,
-        /** Same output as the craft just taken from the table. */
-        REPEAT,
-        /** No furnace, and the player holds something that smelts into a gear material. */
-        SMELTER,
-        /**
-         * A recipe the server never sent in the book, almost always from a mod, and the player
-         * does not own the result yet. It outranks gear made from the same materials.
-         */
-        OFF_BOOK,
-        /** Gear of a kind the player lacks, or better than what they hold. One per kind. */
-        GEAR_GAP,
-        /** Furnace, chest, torch or bed the player does not own. */
-        ESSENTIAL,
-        /** Food while the hunger bar is down. */
-        HUNGRY_FOOD,
-        /** Feeds gear or essentials and the player has under a stack of it. */
-        MATERIAL,
-        FOOD,
-        OTHER
-    }
+    /** A death counts as recent for this long, fading linearly. */
+    public static final double DEATH_WINDOW_MS = 300_000d;
+    public static final int HOSTILES_FOR_FULL_SIGNAL = 3;
+    /** Ingredients this fresh make even a building block worth showing. */
+    public static final double FRESH_ENOUGH = 0.5d;
+    /** A family the player has chosen this often is worth showing without any rule. */
+    public static final double LIKED_FAMILY = 0.5d;
+    /** Below this many crafts' worth of ingredients there is no surplus. */
+    public static final double BULK_FROM_CRAFTS = 4d;
+    /** Surplus is full at {@code BULK_FROM_CRAFTS * 2^BULK_DOUBLINGS} crafts: 32. */
+    public static final double BULK_DOUBLINGS = 3d;
 
     public record Candidate(RecipeFacts facts, GridMatch match, int sourceIndex) {
         public Candidate(RecipeFacts facts, GridMatch match) {
@@ -68,7 +43,7 @@ public final class SuggestionRanker {
      * @param hungry the hunger bar has dropped enough that food should come before materials
      * @param carriedItem item on the cursor, -1 when empty; it is what the player is about to place
      * @param partial the grid already holds items the player placed
-     * @param learning accept/reject evidence for a recipe's family in the current situation, else 0
+     * @param station crafting, furnace, blast_furnace or smoker
      */
     public record Context(
             Map<Integer, Integer> inventory,
@@ -81,59 +56,187 @@ public final class SuggestionRanker {
             long lastCraftTime,
             long nowMillis,
             boolean partial,
-            ToDoubleFunction<RecipeFacts> learning
+            String station,
+            WorldSignals world,
+            CraftModel model
     ) {}
 
-    public record Scored(int index, ScoreBreakdown score) {}
+    /**
+     * @param shown false for filler hidden behind useful suggestions; it is still scored so a
+     *              manual craft of it can be learned
+     */
+    public record Scored(int index, ScoreBreakdown score, boolean shown) {}
 
     private SuggestionRanker() {}
 
     public static List<Scored> rank(List<Candidate> candidates, Context context) {
         candidates = usingCarried(candidates, context.carriedItem());
+        CraftModel model = context.model() == null ? CraftModel.priorsOnly() : context.model();
         int size = candidates.size();
-        Tier[] tiers = new Tier[size];
-        Map<GearKind, Integer> bestGap = new EnumMap<>(GearKind.class);
-        for (int index = 0; index < size; index++) {
-            RecipeFacts facts = candidates.get(index).facts();
-            tiers[index] = baseTier(facts, context);
-            if (tiers[index] == Tier.GEAR_GAP) {
-                bestGap.merge(facts.gearKind(), facts.quality(), Math::max);
+        Map<GearKind, Integer> bestUpgrade = new EnumMap<>(GearKind.class);
+        for (Candidate candidate : candidates) {
+            RecipeFacts facts = candidate.facts();
+            if (isUpgrade(facts, context)) {
+                bestUpgrade.merge(facts.gearKind(), facts.quality(), Math::max);
             }
         }
+        Features[] features = new Features[size];
+        boolean[] useful = new boolean[size];
         boolean anyUseful = false;
         for (int index = 0; index < size; index++) {
-            RecipeFacts facts = candidates.get(index).facts();
-            if (tiers[index] == Tier.GEAR_GAP && facts.quality() < bestGap.get(facts.gearKind())) {
-                tiers[index] = Tier.OTHER;
-            }
-            anyUseful |= tiers[index] != Tier.OTHER;
-        }
-        if (context.partial()) {
-            // A finished grid wins unless it is filler and the placed items also start something useful.
-            for (int index = 0; index < size; index++) {
-                GridMatch match = candidates.get(index).match();
-                if (match != null && match.exact() && (tiers[index] != Tier.OTHER || !anyUseful)) {
-                    tiers[index] = Tier.COMPLETE;
-                }
-            }
+            features[index] = new Features();
+            useful[index] = describe(candidates.get(index), context, model, bestUpgrade, features[index]);
+            anyUseful |= useful[index];
         }
         List<Scored> scored = new ArrayList<>(size);
         for (int index = 0; index < size; index++) {
-            if (!context.partial() && anyUseful && tiers[index] == Tier.OTHER) {
-                continue;
+            boolean shown = true;
+            if (context.partial()) {
+                // A finished grid wins unless it is filler and the placed items also start something useful.
+                GridMatch match = candidates.get(index).match();
+                if (match != null && match.exact() && (useful[index] || !anyUseful)) {
+                    features[index].add("r:complete", 1d);
+                }
+            } else if (anyUseful && !useful[index]) {
+                shown = false;
             }
-            scored.add(new Scored(index, score(candidates.get(index), tiers[index], context)));
+            scored.add(new Scored(index, new ScoreBreakdown(model.score(features[index]), features[index]), shown));
         }
         List<Candidate> ordered = candidates;
         scored.sort(Comparator
-                .comparingDouble((Scored entry) -> rankKey(entry.score())).reversed()
-                .thenComparing(Comparator.comparingDouble((Scored entry) -> entry.score().within()).reversed())
+                .comparingDouble((Scored entry) -> entry.score().total()).reversed()
                 .thenComparingInt(entry -> ordered.get(entry.index()).facts().displayId()));
         List<Scored> remapped = new ArrayList<>(scored.size());
         for (Scored entry : scored) {
-            remapped.add(new Scored(ordered.get(entry.index()).sourceIndex, entry.score()));
+            remapped.add(new Scored(ordered.get(entry.index()).sourceIndex, entry.score(), entry.shown()));
         }
         return remapped;
+    }
+
+    /**
+     * Fills the features of one recipe.
+     *
+     * @return whether a rule other than filler applies, so the recipe is worth showing
+     */
+    private static boolean describe(
+            Candidate candidate,
+            Context context,
+            CraftModel model,
+            Map<GearKind, Integer> bestUpgrade,
+            Features out
+    ) {
+        RecipeFacts facts = candidate.facts();
+        WorldSignals world = context.world() == null ? WorldSignals.NONE : context.world();
+        int owned = context.inventory().getOrDefault(facts.outputItem(), 0);
+        boolean repeat = isRepeat(facts, context);
+        boolean gear = facts.gearKind() != null;
+        boolean useful = false;
+        boolean wanted = !gear && owned == 0;
+
+        if (repeat) {
+            out.add("r:repeat", 1d);
+            useful = true;
+        }
+        if (facts.smelter() && owned == 0 && context.smeltNeed()) {
+            out.add("r:smelter", 1d);
+            useful = true;
+        }
+        if (facts.offBook() && owned == 0 && !facts.bulkCompression()) {
+            out.add("r:off_book_new", 1d);
+            useful = true;
+        }
+        if (gear && isUpgrade(facts, context) && facts.quality() == bestUpgrade.get(facts.gearKind())) {
+            out.add("r:gear_upgrade", 1d);
+            out.add("r:gear_priority", facts.gearKind().priority());
+            useful = true;
+            wanted = true;
+        }
+        if (gear && facts.gearKind() == world.wornKind() && facts.quality() >= world.wornQuality()) {
+            out.add("r:worn_replacement", 1d);
+            useful = true;
+            wanted = true;
+        }
+        double deathFade = deathFade(world);
+        if (gear && deathFade > 0d && world.lostKinds().contains(facts.gearKind()) && isUpgrade(facts, context)) {
+            out.add("r:lost_on_death", deathFade);
+            useful = true;
+            wanted = true;
+        }
+        if (facts.essential() && owned == 0) {
+            out.add("r:essential_new", 1d);
+            useful = true;
+        }
+        if (facts.food()) {
+            out.add("r:food", 1d);
+            if (context.hungry()) {
+                out.add("r:hungry_food", 1d);
+            }
+            useful = true;
+        }
+        if (facts.feedsUseful() > 0 && !facts.bulkCompression() && owned < facts.outputMaxStack()) {
+            out.add("r:material", 1d);
+            useful = true;
+        }
+        // Four stacks of cobble say the player came back from digging and will build, not tool up.
+        double bulk = facts.bulkCompression() ? 0d : bulk(facts, context.inventory());
+        if (bulk > 0d && !gear) {
+            out.add("r:bulk", bulk);
+            useful = true;
+        }
+        double recency = recency(facts, context);
+        out.add("r:recency", recency);
+        out.add("r:fill", candidate.match() == null ? 0d : candidate.match().fill());
+        if (owned > 0 && !repeat) {
+            out.add("r:owned", 1d);
+        }
+        if (facts.bulkCompression()
+                && facts.bulkItem() >= 0
+                && context.inventory().getOrDefault(facts.bulkItem(), 0) < facts.bulkPenaltyBelow()) {
+            out.add("r:compression", 1d);
+        }
+        String family = facts.family();
+        // Stairs from cobble just mined, or a family this player keeps making, is not filler.
+        if (recency > FRESH_ENOUGH || model.weight("f:" + family) > LIKED_FAMILY) {
+            useful = true;
+        }
+        if (!useful && owned == 0) {
+            out.add("r:filler", 1d);
+        }
+
+        out.add("f:" + family, 1d);
+        out.add("at:" + context.station() + "*" + family, 1d);
+        if (!world.dimension().isEmpty()) {
+            out.add("dim:" + world.dimension() + "*" + family, 1d);
+        }
+        if (context.hungry()) {
+            out.add("hungry*" + family, 1d);
+        }
+        out.add("bulk*" + family, bulk);
+        if (wanted) {
+            out.add("died*" + family, deathFade);
+            out.add("hostile*" + family, Math.min(1d, world.hostiles() / (double) HOSTILES_FOR_FULL_SIGNAL));
+            out.add("night*" + family, world.night() ? 1d : 0d);
+            out.add("dark*" + family, world.dark() ? 1d : 0d);
+            out.add("underground*" + family, world.underground() ? 1d : 0d);
+            out.add("low_health*" + family, world.lowHealth() ? 1d : 0d);
+            if (!world.minedWith().isEmpty()) {
+                out.add("mined_" + world.minedWith() + "*" + family, world.minedFade());
+            }
+        }
+        return useful;
+    }
+
+    /** 1 right after a death, 0 once {@link #DEATH_WINDOW_MS} has passed or when there was none. */
+    private static double deathFade(WorldSignals world) {
+        if (world.sinceDeathMs() < 0L || world.sinceDeathMs() >= DEATH_WINDOW_MS) {
+            return 0d;
+        }
+        return 1d - world.sinceDeathMs() / DEATH_WINDOW_MS;
+    }
+
+    private static boolean isUpgrade(RecipeFacts facts, Context context) {
+        return facts.gearKind() != null
+                && facts.quality() > context.bestQuality().getOrDefault(facts.gearKind(), 0);
     }
 
     /**
@@ -162,91 +265,49 @@ public final class SuggestionRanker {
         return false;
     }
 
-    static Tier baseTier(RecipeFacts facts, Context context) {
-        int owned = context.inventory().getOrDefault(facts.outputItem(), 0);
-        if (isRepeat(facts, context)) {
-            return Tier.REPEAT;
+    private static double recency(RecipeFacts facts, Context context) {
+        if (context.carriedItem() >= 0 && mentions(facts, context.carriedItem())) {
+            return 1d;
         }
-        if (facts.smelter() && owned == 0 && context.smeltNeed()) {
-            return Tier.SMELTER;
-        }
-        if (facts.essential() && owned == 0) {
-            return Tier.ESSENTIAL;
-        }
-        if (facts.gearKind() != null
-                && facts.quality() > context.bestQuality().getOrDefault(facts.gearKind(), 0)) {
-            return Tier.GEAR_GAP;
-        }
-        if (facts.offBook() && owned == 0 && !facts.bulkCompression()) {
-            return Tier.OFF_BOOK;
-        }
-        if (facts.food()) {
-            return context.hungry() ? Tier.HUNGRY_FOOD : Tier.FOOD;
-        }
-        if (facts.feedsUseful() > 0 && !facts.bulkCompression() && owned < facts.outputMaxStack()) {
-            return Tier.MATERIAL;
-        }
-        return Tier.OTHER;
-    }
-
-    /**
-     * Log evidence from accept and reject counts. Below {@link #LEARNING_MIN_EVENTS} it is zero,
-     * so the ladder is unchanged until the same choice has been repeated.
-     */
-    public static double evidence(int accept, int reject) {
-        if (accept + reject < LEARNING_MIN_EVENTS) {
-            return 0d;
-        }
-        return Math.log((accept + LEARNING_ALPHA) / (reject + LEARNING_ALPHA));
-    }
-
-    private static double rankKey(ScoreBreakdown score) {
-        return -score.tier().ordinal() * TIER_STEP + score.evidence();
-    }
-
-    private static ScoreBreakdown score(Candidate candidate, Tier tier, Context context) {
-        RecipeFacts facts = candidate.facts();
         double recency = 0d;
         for (int[] ingredient : facts.ingredients()) {
             recency = Math.max(recency, bestRecency(ingredient, context.recentTimes(), context.nowMillis()));
         }
-        if (context.carriedItem() >= 0 && mentions(facts, context.carriedItem())) {
-            recency = 1d;
-        }
-        double fill = candidate.match() == null ? 0d : candidate.match().fill();
-        double legacy = legacy(facts, context);
-        double within = fill * FILL_WEIGHT;
-        if (tier == Tier.OTHER) {
-            within += legacy;
-        } else {
-            within += recency * RECENCY_WEIGHT;
-            if (tier == Tier.GEAR_GAP) {
-                within += facts.gearKind().priority();
-            }
-        }
-        double learned = context.learning() == null ? 0d : context.learning().applyAsDouble(facts);
-        return new ScoreBreakdown(tier, within, recency, fill, legacy, learned);
+        return recency;
     }
 
-    /** Fallback order for filler: summed ingredient freshness, new output, already owned, compression. */
-    static double legacy(RecipeFacts facts, Context context) {
-        double recency = 0d;
-        for (int[] ingredient : facts.ingredients()) {
-            recency += bestRecency(ingredient, context.recentTimes(), context.nowMillis());
+    /**
+     * 0 below {@link #BULK_FROM_CRAFTS} crafts' worth of ingredients, rising by a third per
+     * doubling, 1 from 32 crafts. Identical cells are one ingredient needed several times.
+     */
+    static double bulk(RecipeFacts facts, Map<Integer, Integer> inventory) {
+        int[][] cells = facts.ingredients();
+        if (cells.length == 0) {
+            return 0d;
         }
-        int owned = context.inventory().getOrDefault(facts.outputItem(), 0);
-        double total = recency;
-        if (owned == 0) {
-            total += FRESH_OUTPUT;
-        } else if (!isRepeat(facts, context)) {
-            total += OWNED;
+        double crafts = Double.MAX_VALUE;
+        boolean[] counted = new boolean[cells.length];
+        for (int index = 0; index < cells.length; index++) {
+            if (counted[index]) {
+                continue;
+            }
+            int needed = 0;
+            for (int other = index; other < cells.length; other++) {
+                if (!counted[other] && Arrays.equals(cells[index], cells[other])) {
+                    counted[other] = true;
+                    needed++;
+                }
+            }
+            long available = 0L;
+            for (int itemId : cells[index]) {
+                available += inventory.getOrDefault(itemId, 0);
+            }
+            crafts = Math.min(crafts, available / (double) needed);
         }
-        if (facts.bulkCompression()
-                && facts.bulkItem() >= 0
-                && context.inventory().getOrDefault(facts.bulkItem(), 0) < facts.bulkPenaltyBelow()) {
-            total += COMPRESSION;
+        if (crafts <= BULK_FROM_CRAFTS) {
+            return 0d;
         }
-        return total;
+        return Math.min(1d, Math.log(crafts / BULK_FROM_CRAFTS) / Math.log(2d) / BULK_DOUBLINGS);
     }
 
     private static boolean isRepeat(RecipeFacts facts, Context context) {

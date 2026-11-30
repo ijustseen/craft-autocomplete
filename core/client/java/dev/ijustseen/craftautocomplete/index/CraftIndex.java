@@ -319,7 +319,9 @@ public final class CraftIndex {
         }
         draft.displayId = displayId;
         draft.station = station;
-        draft.offBook = true;
+        // In singleplayer every vanilla recipe not yet unlocked is missing from the book too;
+        // only a mod's recipe is something the book could never show.
+        draft.offBook = !"minecraft".equals(holder.id().identifier().getNamespace());
         draft.handRecipe = recipe;
         describeOutput(draft, result);
         return draft;
@@ -428,6 +430,7 @@ public final class CraftIndex {
         draft.smelter = ItemTraits.smelter(output);
         draft.food = result.has(DataComponents.FOOD);
         draft.outputMaxStack = output.getDefaultMaxStackSize();
+        draft.family = ItemTraits.family(output, draft.gearKind, draft.food);
     }
 
     private static long signature(Draft draft) {
@@ -597,6 +600,7 @@ public final class CraftIndex {
         boolean food;
         int outputMaxStack;
         boolean offBook;
+        String family = "";
         Recipe<?> handRecipe;
 
         Draft(RecipeDisplayEntry entry, int outputId, int[][] ingredients) {
@@ -627,7 +631,8 @@ public final class CraftIndex {
                     food,
                     outputMaxStack,
                     feedsUseful,
-                    offBook
+                    offBook,
+                    family
             );
         }
     }

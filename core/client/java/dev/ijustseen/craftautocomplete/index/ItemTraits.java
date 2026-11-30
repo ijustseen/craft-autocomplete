@@ -57,6 +57,23 @@ public final class ItemTraits {
         return item == Items.FURNACE;
     }
 
+    /**
+     * Key the learned weights share between similar outputs: every pickaxe is one family, every
+     * bed is one family, any food is one family.
+     */
+    public static String family(Item item, GearKind gearKind, boolean food) {
+        if (gearKind != null) {
+            return "gear:" + gearKind.name().toLowerCase(java.util.Locale.ROOT);
+        }
+        if (BuiltInRegistries.ITEM.wrapAsHolder(item).is(ItemTags.BEDS)) {
+            return "bed";
+        }
+        if (food) {
+            return "food";
+        }
+        return "item:" + BuiltInRegistries.ITEM.getKey(item);
+    }
+
     public static boolean essential(Item item) {
         return item == Items.FURNACE
                 || item == Items.CHEST

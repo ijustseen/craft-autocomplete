@@ -15,6 +15,8 @@ package dev.ijustseen.craftautocomplete.rank;
  * @param food the output is edible
  * @param feedsUseful how many gear or essential recipes take the output as an ingredient
  * @param offBook the local world has this recipe and the server never put it in the recipe book
+ * @param family key that learned weights share: {@code gear:pickaxe}, {@code bed}, {@code food},
+ *               otherwise {@code item:<id>}
  */
 public record RecipeFacts(
         int displayId,
@@ -34,5 +36,6 @@ public record RecipeFacts(
         boolean food,
         int outputMaxStack,
         int feedsUseful,
-        boolean offBook
+        boolean offBook,
+        String family
 ) {}

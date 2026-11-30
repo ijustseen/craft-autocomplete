@@ -5,8 +5,10 @@ import dev.ijustseen.craftautocomplete.index.CraftIndex;
 import dev.ijustseen.craftautocomplete.index.IndexedCraft;
 import dev.ijustseen.craftautocomplete.index.ItemTraits;
 import dev.ijustseen.craftautocomplete.index.Station;
+import dev.ijustseen.craftautocomplete.learn.CraftSession;
 import dev.ijustseen.craftautocomplete.learn.PlayerWeights;
-import dev.ijustseen.craftautocomplete.rank.CraftSignals;
+import dev.ijustseen.craftautocomplete.learn.WorldSense;
+import dev.ijustseen.craftautocomplete.rank.Features;
 import dev.ijustseen.craftautocomplete.rank.GearKind;
 import dev.ijustseen.craftautocomplete.rank.GridMatch;
 import dev.ijustseen.craftautocomplete.rank.ScoreBreakdown;
@@ -23,7 +25,6 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractRecipeBookScreen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.player.LocalPlayer;
-import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.StackedItemContents;
@@ -40,6 +41,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -55,6 +57,8 @@ public final class SuggestionController {
     private static final int MAIN_INVENTORY_SLOTS = 36;
     /** Two drumsticks down: food then ranks above materials. */
     private static final int HUNGRY_BELOW = 17;
+    /** Update strength for plain Tab on the top pick and for undoing it. */
+    private static final double WEAK = 0.3d;
 
     private final RecentItems recentItems;
     private final CraftIndex index;
@@ -73,21 +77,32 @@ public final class SuggestionController {
 
     private int selectedDisplayId = NO_RECIPE;
     private int selectedIndex;
+    private double selectedFill;
     private int loggedWinnerId = NO_RECIPE;
     private boolean loggedWinner;
     private boolean acceptHeld;
     private boolean pinned;
     private List<GhostIcon> ghosts = List.of();
     private List<RankedCraft> ranked = List.of();
-    private String situation = "";
-    private String shownFamily = "";
-    private String placedSituation = "";
-    private String placedFamily = "";
+    private final WorldSense worldSense = new WorldSense();
+    private Map<GearKind, Integer> heldQuality = Map.of();
+    /** Ranking on the empty grid: the moment the player decides what to make. */
+    private List<RankedCraft> openingRanked = List.of();
+    /** What {@link #openingRanked} was ranked from, to score a recipe that was not in it after the fact. */
+    private List<SuggestionRanker.Candidate> openingCandidates = List.of();
+    private SuggestionRanker.Context openingContext;
+    /** Recipes of the last refresh; on a full grid this includes the one being crafted. */
+    private List<IndexedCraft> latestCrafts = List.of();
+    /** Suggestions the player cycled past since the last choice. */
+    private final Map<Integer, Features> passed = new LinkedHashMap<>();
+    private final CraftSession session = new CraftSession();
+    private RankedCraft placed;
+    /** Best other suggestion when Tab was pressed: the pair partner for weak updates. */
+    private RankedCraft placedAlternative;
     private Station placedStation;
     private int placedOutput = -1;
+    private boolean placedWeak;
     private boolean sawPlacedGrid;
-    private boolean cycled;
-    private boolean countResultAsAccept;
     private boolean awaitingCraft;
     /** The furnace menu has reported its contents, and one more refresh has seen that report. */
     private boolean furnaceSawSync;
@@ -97,6 +112,7 @@ public final class SuggestionController {
         this.recentItems = recentItems;
         this.index = index;
         this.weights = weights;
+        worldSense.register();
     }
 
     public void onScreenInit(AbstractRecipeBookScreen<?> screen) {
@@ -104,7 +120,8 @@ public final class SuggestionController {
         selectedIndex = 0;
         pinned = false;
         acceptHeld = false;
-        cycled = false;
+        // Opening a second station without closing the first still ends the first session.
+        endSession();
         hideTicks = 0;
         lastFingerprint = Long.MIN_VALUE;
         lastGrid = new int[0];
@@ -138,7 +155,7 @@ public final class SuggestionController {
                 lastResultItem = -1;
                 lastCraftItem = -1;
                 lastCraftTime = 0L;
-                awaitingCraft = false;
+                endSession();
             }
             return;
         }
@@ -150,11 +167,15 @@ public final class SuggestionController {
             lastCraftItem = -1;
             lastCraftTime = 0L;
             lastFingerprint = Long.MIN_VALUE;
-            awaitingCraft = false;
+            endSession();
         }
         StationView view = StationView.of(client.gui.screen());
         // Grid and fuel items count as held, so moving them to and from the inventory is not a pickup.
         Map<Integer, Integer> totals = totals(player, view);
+        if (!totals.equals(previousTotals)) {
+            heldQuality = bestQuality(totals);
+        }
+        worldSense.tick(player, heldQuality, now);
         if (view != null) {
             currentTotals = totals;
             noteResultTaken(view, totals, now);
@@ -165,6 +186,7 @@ public final class SuggestionController {
             if (awaitingCraft) {
                 finishAbandonedCraft(totals);
             }
+            endSession();
             lastResultItem = -1;
         }
         recentItems.observe(totals, now);
@@ -230,16 +252,33 @@ public final class SuggestionController {
         selectedDisplayId = craft.facts().displayId();
         pinned = true;
         hideTicks = HIDE_AFTER_PLACE_TICKS;
-        placedSituation = situation;
-        placedFamily = shownFamily;
-        placedStation = view.station();
-        placedOutput = craft.facts().outputItem();
-        countResultAsAccept = !cycled;
-        if (cycled) {
-            weights.accept(situation, shownFamily);
-            cycled = false;
+        learnFromTab(view, selected);
+    }
+
+    /**
+     * Tab after cycling is a clear choice over everything passed. Plain Tab on the top pick is
+     * weak because players press it without reading; it only counts once the result is taken.
+     */
+    private void learnFromTab(StationView view, RankedCraft selected) {
+        boolean cycledHere = !passed.isEmpty();
+        preferOverPassed(selected);
+        placed = selected;
+        placedAlternative = null;
+        for (RankedCraft other : ranked) {
+            if (other != selected) {
+                placedAlternative = other;
+                break;
+            }
         }
+        placedStation = view.station();
+        placedOutput = selected.craft().facts().outputItem();
+        placedWeak = !cycledHere;
         sawPlacedGrid = false;
+        if (view.fuel() != null) {
+            // Smelting finishes long after the screen closes, so a furnace Tab counts right away.
+            acceptPlaced();
+            return;
+        }
         awaitingCraft = true;
     }
 
@@ -292,12 +331,11 @@ public final class SuggestionController {
         if (ranked.size() < 2) {
             return;
         }
-        weights.reject(situation, shownFamily);
-        cycled = true;
+        RankedCraft leaving = ranked.get(selectedIndex);
+        passed.putIfAbsent(leaving.craft().facts().displayId(), leaving.score().features());
         selectedIndex = Math.floorMod(selectedIndex + direction, ranked.size());
         selectedDisplayId = ranked.get(selectedIndex).craft().facts().displayId();
         pinned = true;
-        rememberShown();
         ghosts = layout(view, ranked.get(selectedIndex));
     }
 
@@ -307,16 +345,13 @@ public final class SuggestionController {
         }
         index.rebuildIfNeeded(client.player.getRecipeBook(), client.level);
         if (awaitingCraft && placedStation != view.station()) {
-            weights.reject(placedSituation, placedFamily);
-            awaitingCraft = false;
+            undoTab();
         }
         int[] grid = gridItems(view);
         if (awaitingCraft && !allEmpty(grid)) {
             sawPlacedGrid = true;
         } else if (awaitingCraft && sawPlacedGrid) {
-            weights.reject(placedSituation, placedFamily);
-            awaitingCraft = false;
-            sawPlacedGrid = false;
+            undoTab();
         }
         int carried = itemId(view.menu().getCarried());
         int fuel = view.fuel() == null ? -1 : itemId(view.fuel().getItem());
@@ -372,28 +407,47 @@ public final class SuggestionController {
             candidates.add(new SuggestionRanker.Candidate(craft.facts(), match));
         }
         Map<GearKind, Integer> quality = bestQuality(totals);
-        boolean hungry = client.player.getFoodData().getFoodLevel() < HUNGRY_BELOW;
-        boolean smeltNeed = index.needsSmelting(totals);
-        situation = CraftSignals.situation(view.station().name(), hungry, smeltNeed, quality, partial);
         SuggestionRanker.Context context = new SuggestionRanker.Context(
                 totals,
                 recentItems.timestamps(now),
                 quality,
-                smeltNeed,
-                hungry,
+                index.needsSmelting(totals),
+                client.player.getFoodData().getFoodLevel() < HUNGRY_BELOW,
                 carried,
                 lastCraftItem,
                 lastCraftTime,
                 now,
                 partial,
-                facts -> weights.evidence(situation, CraftSignals.family(facts, this::itemKey))
+                view.station().name().toLowerCase(Locale.ROOT),
+                worldSense.read(client, quality, now),
+                weights.model()
         );
         List<RankedCraft> next = new ArrayList<>();
+        List<RankedCraft> all = new ArrayList<>();
         for (SuggestionRanker.Scored scored : SuggestionRanker.rank(candidates, context)) {
-            next.add(new RankedCraft(crafts.get(scored.index()), candidates.get(scored.index()).match(), scored.score()));
+            RankedCraft craft = new RankedCraft(crafts.get(scored.index()), candidates.get(scored.index()).match(), scored.score());
+            all.add(craft);
+            if (scored.shown()) {
+                next.add(craft);
+            }
         }
+        int followId = selectedDisplayId;
+        double followFill = selectedFill;
         ranked = next;
-        int keptId = pinned ? selectedDisplayId : NO_RECIPE;
+        latestCrafts = crafts;
+        if (!partial) {
+            openingCandidates = candidates;
+            openingContext = context;
+            // Shown ones first, so index 0 is the suggestion the player actually saw.
+            List<RankedCraft> opening = new ArrayList<>(next);
+            for (RankedCraft craft : all) {
+                if (!next.contains(craft)) {
+                    opening.add(craft);
+                }
+            }
+            openingRanked = opening;
+        }
+        int keptId = pinned ? followId : followThroughComplete(partial, followId, followFill);
         selectedIndex = 0;
         selectedDisplayId = ranked.isEmpty() ? NO_RECIPE : ranked.get(0).craft().facts().displayId();
         if (keptId != NO_RECIPE) {
@@ -408,9 +462,40 @@ public final class SuggestionController {
                 pinned = false;
             }
         }
+        selectedFill = fillOf(selectedIndex);
         ghosts = ranked.isEmpty() ? List.of() : layout(view, ranked.get(selectedIndex));
-        rememberShown();
         logWinner(view, ranked.isEmpty() ? null : ranked.get(0));
+    }
+
+    /**
+     * Five iron ingots on the way to a chestplate already spell a helmet. While the player keeps
+     * filling the grid toward the recipe they were following, a complete smaller recipe must not
+     * take over the ghost for a moment.
+     *
+     * @return the recipe to keep selected, or {@link #NO_RECIPE} to take the new top
+     */
+    private int followThroughComplete(boolean partial, int followId, double followFill) {
+        if (!partial || followId == NO_RECIPE || ranked.isEmpty()) {
+            return NO_RECIPE;
+        }
+        RankedCraft top = ranked.get(0);
+        if (top.craft().facts().displayId() == followId || !top.score().features().has("r:complete")) {
+            return NO_RECIPE;
+        }
+        for (RankedCraft craft : ranked) {
+            if (craft.craft().facts().displayId() == followId) {
+                double fill = craft.match().fill();
+                return fill > 0d && fill >= followFill ? followId : NO_RECIPE;
+            }
+        }
+        return NO_RECIPE;
+    }
+
+    private double fillOf(int position) {
+        if (position < 0 || position >= ranked.size()) {
+            return 0d;
+        }
+        return ranked.get(position).match().fill();
     }
 
     private List<GhostIcon> layout(StationView view, RankedCraft craft) {
@@ -503,16 +588,10 @@ public final class SuggestionController {
             lastCraftItem = lastResultItem;
             lastCraftTime = now;
             if (awaitingCraft && lastResultItem == placedOutput) {
-                if (countResultAsAccept) {
-                    weights.accept(placedSituation, placedFamily);
-                }
+                acceptPlaced();
                 awaitingCraft = false;
-            } else if (!awaitingCraft) {
-                String crafted = familyForOutput(lastResultItem);
-                weights.accept(situation, crafted);
-                if (!crafted.equals(shownFamily)) {
-                    weights.reject(situation, shownFamily);
-                }
+            } else if (!awaitingCraft && view.fuel() == null) {
+                learnFromManualCraft(lastResultItem);
             } else {
                 awaitingCraft = false;
             }
@@ -520,48 +599,121 @@ public final class SuggestionController {
         lastResultItem = itemId(view.result().getItem());
     }
 
+    /** The recipe Tab placed was crafted. Weak unless the player cycled to it first. */
+    private void acceptPlaced() {
+        session.crafted(idOf(placed), CraftSession.Outcome.TAB_ACCEPTED);
+        if (placedWeak && placedAlternative != null) {
+            session.prefer(idOf(placed), placed.score().features(),
+                    idOf(placedAlternative), placedAlternative.score().features(), WEAK);
+        }
+    }
+
+    /**
+     * The player built something by hand. Judged against the ranking on the empty grid, which is
+     * what they saw when deciding: a different item is a clear choice over our top pick.
+     */
+    private void learnFromManualCraft(int outputItem) {
+        if (openingRanked.isEmpty()) {
+            return;
+        }
+        RankedCraft made = null;
+        for (RankedCraft craft : openingRanked) {
+            if (craft.craft().facts().outputItem() == outputItem) {
+                made = craft;
+                break;
+            }
+        }
+        if (made == null) {
+            made = scoreAtOpening(outputItem);
+        }
+        if (made == null) {
+            return;
+        }
+        RankedCraft top = openingRanked.get(0);
+        session.crafted(idOf(made), made == top
+                ? CraftSession.Outcome.MANUAL_AS_SUGGESTED
+                : CraftSession.Outcome.MANUAL_OVERRIDE);
+        if (made == top) {
+            if (openingRanked.size() > 1) {
+                RankedCraft second = openingRanked.get(1);
+                session.prefer(idOf(made), made.score().features(), idOf(second), second.score().features(), WEAK);
+            }
+        } else {
+            session.prefer(idOf(made), made.score().features(), idOf(top), top.score().features(), 1d);
+        }
+        preferOverPassed(made);
+    }
+
+    /**
+     * The recipe crafted by hand was not among the opening candidates: the pool is capped, and
+     * ingredients may have come from a chest after the grid was last empty. It is scored now
+     * against the opening state, beside the opening candidates, so the pair compares like with like.
+     */
+    private RankedCraft scoreAtOpening(int outputItem) {
+        if (openingContext == null) {
+            return null;
+        }
+        for (IndexedCraft craft : latestCrafts) {
+            if (craft.facts().outputItem() != outputItem) {
+                continue;
+            }
+            List<SuggestionRanker.Candidate> pool = new ArrayList<>(openingCandidates);
+            pool.add(new SuggestionRanker.Candidate(craft.facts(), null));
+            int late = pool.size() - 1;
+            for (SuggestionRanker.Scored scored : SuggestionRanker.rank(pool, openingContext)) {
+                if (scored.index() == late) {
+                    return new RankedCraft(craft, null, scored.score());
+                }
+            }
+            return null;
+        }
+        return null;
+    }
+
+    private void preferOverPassed(RankedCraft chosen) {
+        for (Map.Entry<Integer, Features> entry : passed.entrySet()) {
+            session.prefer(idOf(chosen), chosen.score().features(), entry.getKey(), entry.getValue(), 1d);
+        }
+        passed.clear();
+    }
+
+    /** Tab put a recipe in the grid and the player took it back out instead of crafting. */
+    private void undoTab() {
+        if (placed != null && placedAlternative != null) {
+            session.prefer(idOf(placedAlternative), placedAlternative.score().features(),
+                    idOf(placed), placed.score().features(), WEAK);
+        }
+        if (placed != null) {
+            session.undone();
+        }
+        awaitingCraft = false;
+        sawPlacedGrid = false;
+    }
+
     /** The screen closed before the result was taken. A grown output still counts as a craft. */
     private void finishAbandonedCraft(Map<Integer, Integer> totals) {
         boolean tookResult = placedOutput >= 0 && count(totals, placedOutput) > count(previousTotals, placedOutput);
         if (tookResult) {
-            if (countResultAsAccept) {
-                weights.accept(placedSituation, placedFamily);
-            }
+            acceptPlaced();
+            awaitingCraft = false;
         } else {
-            weights.reject(placedSituation, placedFamily);
+            undoTab();
         }
+    }
+
+    /** Turns this station visit into training pairs and saves once, off the render thread. */
+    private void endSession() {
         awaitingCraft = false;
+        passed.clear();
+        openingRanked = List.of();
+        openingCandidates = List.of();
+        openingContext = null;
+        latestCrafts = List.of();
+        session.flush(weights);
     }
 
-    private void rememberShown() {
-        if (ranked.isEmpty()) {
-            shownFamily = "";
-            return;
-        }
-        shownFamily = CraftSignals.family(ranked.get(selectedIndex).craft().facts(), this::itemKey);
-    }
-
-    private String familyForOutput(int itemId) {
-        for (RankedCraft craft : ranked) {
-            if (craft.craft().facts().outputItem() == itemId) {
-                return CraftSignals.family(craft.craft().facts(), this::itemKey);
-            }
-        }
-        Item item = BuiltInRegistries.ITEM.byId(itemId);
-        if (ItemTraits.gearKind(item) != null) {
-            return "gear:" + ItemTraits.gearKind(item).name();
-        }
-        if (ItemTraits.essential(item)) {
-            return "essential:" + itemKey(itemId);
-        }
-        if (item.getDefaultInstance().has(DataComponents.FOOD)) {
-            return "food";
-        }
-        return "item:" + itemKey(itemId);
-    }
-
-    private String itemKey(int itemId) {
-        return BuiltInRegistries.ITEM.getKey(BuiltInRegistries.ITEM.byId(itemId)).toString();
+    private static int idOf(RankedCraft craft) {
+        return craft.craft().facts().displayId();
     }
 
     private static boolean allEmpty(int[] grid) {
@@ -587,17 +739,13 @@ public final class SuggestionController {
         ScoreBreakdown score = winner.score();
         Item item = BuiltInRegistries.ITEM.byId(winner.craft().facts().outputItem());
         CraftAutocomplete.LOGGER.info(
-                "suggestion {} {} id={} tier={} within={} recency={} fill={} legacy={} evidence={} of={}",
+                "suggestion {} {} id={} score={} of={} because {}",
                 view.station(),
                 BuiltInRegistries.ITEM.getKey(item),
                 id,
-                score.tier(),
-                format(score.within()),
-                format(score.recency()),
-                format(score.fill()),
-                format(score.legacy()),
-                format(score.evidence()),
-                ranked.size()
+                format(score.total()),
+                ranked.size(),
+                weights.model().explain(score.features(), 4)
         );
     }
 
@@ -640,7 +788,6 @@ public final class SuggestionController {
         selectedDisplayId = NO_RECIPE;
         pinned = false;
         ghosts = List.of();
-        rememberShown();
         logWinner(view, null);
     }
 
